@@ -83,6 +83,8 @@ class TextArgs(BaseModelArgs):
 class ModelArgs(BaseModelArgs):
     model_type: str
     text_config: dict[str, Any]
+    ple_offload: bool = False
+    ple_cache_dir: str | None = None
     text: TextArgs = field(init=False)
 
     def __post_init__(self) -> None:

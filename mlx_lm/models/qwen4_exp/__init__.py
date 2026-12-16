@@ -5,8 +5,11 @@
 
 from mlx_lm.models.qwen4_exp.config import ModelArgs
 from mlx_lm.models.qwen4_exp.model import Model
+from mlx_lm.models.qwen4_exp.ple_offload import SSDEmbedding, offload_ple_to_ssd
 
 __all__ = [
     "Model",
     "ModelArgs",
+    "SSDEmbedding",
+    "offload_ple_to_ssd",
 ]

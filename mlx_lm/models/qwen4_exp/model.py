@@ -1,17 +1,18 @@
 # Copyright © 2026 Apple Inc.
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
-
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
 from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 from mlx_lm.models.qwen4_exp import checkpoint
 from mlx_lm.models.qwen4_exp.config import ModelArgs, TextArgs
 from mlx_lm.models.qwen4_exp.layers import DecoderLayer, GatedResidual
+from mlx_lm.models.qwen4_exp.ple_offload import offload_ple_to_ssd
 
 __all__ = [
     "Model",
@@ -80,6 +81,10 @@ class Model(nn.Module):
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         return checkpoint.sanitize(self, weights)
+
+    def post_load(self, model_path: Path) -> None:
+        if self.args.ple_offload:
+            offload_ple_to_ssd(self, model_path, cache_dir=self.args.ple_cache_dir)
 
     @property
     def quant_predicate(self) -> Callable[[str, nn.Module], bool]:

@@ -612,6 +612,9 @@ def load_model(
     model.eval()
     model.load_weights(list(weights.items()), strict=strict)
 
+    if hasattr(model, "post_load"):
+        model.post_load(model_path)
+
     if not lazy:
         mx.eval(model.parameters())
 

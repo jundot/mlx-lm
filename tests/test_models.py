@@ -10,7 +10,6 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten, tree_map
-
 from mlx_lm.kernels.gated_delta import gated_delta_kernel
 from mlx_lm.layers import rope as rope_layers
 from mlx_lm.layers.attention import create_causal_mask, scaled_dot_product_attention
@@ -983,6 +982,139 @@ class TestModels(unittest.TestCase):
         }
         moe = qwen4_exp.ModelArgs.from_dict(config)
         self.assertEqual(moe.text.layer_types, args.text.layer_types)
+
+    def test_qwen4_exp_ple_offload(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from mlx_lm.models import qwen4_exp
+        from mlx_lm.utils import get_total_parameters, load_model
+
+        args = qwen4_exp.ModelArgs(
+            model_type="qwen4_exp",
+            text_config=dict(
+                hidden_size=64,
+                num_hidden_layers=4,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=32,
+                vocab_size=10_000,
+                rms_norm_eps=1e-6,
+                full_attention_interval=4,
+                num_experts=8,
+                num_experts_per_tok=2,
+                moe_intermediate_size=32,
+                shared_expert_intermediate_size=32,
+                linear_num_key_heads=2,
+                linear_num_value_heads=4,
+                linear_key_head_dim=16,
+                linear_value_head_dim=16,
+                linear_conv_kernel_dim=4,
+                hc_count=4,
+                hc_lowrank=16,
+                indexer_n_heads=2,
+                indexer_kv_heads=1,
+                indexer_head_dim=16,
+                indexer_budget=8,
+                indexer_compress_ratio=4,
+                ngram_size=3,
+                heads_per_ngram=2,
+                ngram_vocab_size_base=101,
+                ple_embed_dim=128,
+                ple_layer_ids=[2],
+                eos_token_id=1,
+                rope_parameters={
+                    "rope_theta": 10000000,
+                    "partial_rotary_factor": 0.25,
+                },
+            ),
+        )
+        model = qwen4_exp.Model(args)
+        model.eval()
+        model.update(tree_map(lambda p: p.astype(mx.bfloat16), model.parameters()))
+        mx.eval(model.parameters())
+
+        tokens = mx.array([[2, 5, 9, 12, 3, 7, 11]])
+        expected = model(tokens)
+        ref_cache = make_prompt_cache(model)
+        model(tokens[:, :-1], cache=ref_cache)
+        expected_step = model(tokens[:, -1:], cache=ref_cache)
+        mx.eval(expected, expected_step)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+
+            # 1. Unquantized (bfloat16) PLE offload and cached memmap reuse.
+            offloaded = copy.deepcopy(model)
+            qwen4_exp.offload_ple_to_ssd(offloaded, tmp_dir)
+            emb_list = offloaded.model.layers[1].ple.ple_embedding.ngram_embedding
+            self.assertTrue(
+                all(isinstance(e, qwen4_exp.SSDEmbedding) for e in emb_list)
+            )
+            self.assertEqual(
+                tree_flatten(offloaded.model.layers[1].ple.ple_embedding.parameters()),
+                [],
+            )
+            self.assertGreater(get_total_parameters(offloaded), 0)
+            self.assertTrue(mx.allclose(offloaded(tokens), expected, atol=1e-5))
+            off_cache = make_prompt_cache(offloaded)
+            offloaded(tokens[:, :-1], cache=off_cache)
+            self.assertTrue(
+                mx.allclose(
+                    offloaded(tokens[:, -1:], cache=off_cache),
+                    expected_step,
+                    atol=1e-5,
+                )
+            )
+
+            # Zeroed PLE tables must read the saved values back from ple_mmap.
+            reloaded = copy.deepcopy(model)
+            for emb in reloaded.model.layers[1].ple.ple_embedding.ngram_embedding:
+                emb.weight = mx.zeros_like(emb.weight)
+            qwen4_exp.offload_ple_to_ssd(reloaded, tmp_dir)
+            self.assertTrue(mx.allclose(reloaded(tokens), expected, atol=1e-5))
+
+            # 2. Quantized checkpoint via load_model(..., model_config={"ple_offload": True}).
+            quant = copy.deepcopy(model)
+            nn.quantize(
+                quant,
+                32,
+                4,
+                class_predicate=lambda _, m: hasattr(m, "to_quantized")
+                and m.weight.shape[-1] % 32 == 0,
+            )
+            mx.eval(quant.parameters())
+            expected_q = quant(tokens)
+            mx.eval(expected_q)
+
+            ckpt_dir = tmp_dir / "quant_ckpt"
+            ckpt_dir.mkdir()
+            config_payload = {
+                "model_type": "qwen4_exp",
+                "text_config": args.text_config,
+                "quantization": {"group_size": 32, "bits": 4},
+            }
+            (ckpt_dir / "config.json").write_text(
+                json.dumps(config_payload), encoding="utf-8"
+            )
+            mx.save_safetensors(
+                str(ckpt_dir / "model.safetensors"),
+                dict(tree_flatten(quant.parameters())),
+            )
+
+            loaded, _ = load_model(ckpt_dir, model_config={"ple_offload": True})
+            self.assertTrue(
+                all(
+                    isinstance(e, qwen4_exp.SSDEmbedding)
+                    for e in loaded.model.layers[1].ple.ple_embedding.ngram_embedding
+                )
+            )
+            self.assertTrue((ckpt_dir / "ple_mmap" / "meta.json").is_file())
+            self.assertTrue(mx.allclose(loaded(tokens), expected_q, atol=1e-5))
+
+            loaded_cached, _ = load_model(ckpt_dir, model_config={"ple_offload": True})
+            self.assertTrue(mx.allclose(loaded_cached(tokens), expected_q, atol=1e-5))
 
     def test_qwen3_moe(self):
         from mlx_lm.models import qwen3_moe
