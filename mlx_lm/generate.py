@@ -24,7 +24,6 @@ from typing import (
 
 import mlx.core as mx
 import mlx.nn as nn
-import numpy as np
 from mlx.utils import tree_reduce
 from transformers import PreTrainedTokenizer
 
@@ -37,7 +36,7 @@ from .models.cache import (
     make_prompt_cache,
     trim_prompt_cache,
 )
-from .processors import load_processor
+from .processors import load_image, load_processor
 from .sample_utils import LogitsProcessor, Sampler, greedy_sampler, make_sampler
 from .tokenizer_utils import TokenizerWrapper
 from .utils import (
@@ -967,7 +966,8 @@ class TextStateMachine:
     ``normal`` text is the content, ``reasoning`` text the reasoning and each
     visit to ``tool`` one tool call. ``stop`` ends the text: the reader is
     then ``stopped``. The text of ``header``, for the headers of a response
-    format, is dropped.
+    format, is dropped. So are the newlines after a reasoning block or a tool
+    call.
 
     Example:
 
@@ -1007,11 +1007,18 @@ class TextStateMachine:
             self._held = ""
             self._tool = ""
             self._previous = state
+            self._after_block = False
+            self._stop_word: str | None = None
             self._enter(state)
 
         @property
         def stopped(self) -> bool:
             return self._state == "stop"
+
+        @property
+        def stop_word(self) -> str | None:
+            """The marker that moved the reader to ``stop``; None before."""
+            return self._stop_word
 
         def _enter(self, state: TextState) -> None:
             self._state = state
@@ -1022,6 +1029,10 @@ class TextStateMachine:
             self, delta: "TextStateMachine.Delta", text: str
         ) -> "TextStateMachine.Delta":
             if self._state == "normal":
+                if self._after_block:
+                    text = text.lstrip("\r\n")
+                    if text:
+                        self._after_block = False
                 return delta + TextStateMachine.Delta(content=text)
             if self._state == "reasoning":
                 return delta + TextStateMachine.Delta(reasoning=text)
@@ -1039,6 +1050,8 @@ class TextStateMachine:
             if state != self._state:
                 if self._state == "tool":
                     delta = self._close_tool_call(delta)
+                blocks = ("reasoning", "tool")
+                self._after_block = state == "normal" and self._state in blocks
                 self._previous = self._state
             self._enter(state)
             return delta
@@ -1069,6 +1082,8 @@ class TextStateMachine:
                     before = text[begin : i + 1 - len(match[0])]
                     delta = self._add(delta, before)
                     delta = self._move(delta, self._next[match[1]])
+                    if self.stopped:
+                        self._stop_word = "".join(match[0])
                     begin = i + 1
             end = len(text) - self._node.get("__depth__", 0)
             delta = self._add(delta, text[begin:end])
@@ -1106,8 +1121,14 @@ class TextStateMachine:
         return cls({"normal": [(w, "stop") for w in stop_words]})
 
     @classmethod
-    def from_tokenizer(cls, tokenizer: TokenizerWrapper) -> "TextStateMachine":
-        """A TextStateMachine with the markers of a tokenizer."""
+    def from_tokenizer(
+        cls, tokenizer: TokenizerWrapper, *, tool_calls: bool = True
+    ) -> "TextStateMachine":
+        """A TextStateMachine with the markers of a tokenizer.
+
+        With ``tool_calls=False``, ``tool_call_start`` does not start a tool
+        call, but the transitions of a response format still can.
+        """
         transitions = {}
 
         if tokenizer.has_thinking:
@@ -1121,11 +1142,11 @@ class TextStateMachine:
             targets = set()
             for edges in tokenizer.response_transitions.values():
                 targets.update(dst for _, dst in edges)
-            if "tool" not in targets:
+            if tool_calls and "tool" not in targets:
                 transitions.setdefault("normal", []).append(
                     (tokenizer.tool_call_start, "tool")
                 )
-            if tokenizer.has_thinking:
+            if tool_calls and tokenizer.has_thinking:
                 transitions["reasoning"].append((tokenizer.tool_call_start, "tool"))
             # Back to the state the tool call started in.
             transitions["tool"] = (
@@ -2173,22 +2194,18 @@ def main():
             prompt = prompt[test_prompt.index("<query>") :]
 
     if args.image:
-        processor = load_processor(model, config)
+        processor = load_processor(config)
         if processor is None:
             raise ValueError(f"The model {model_path} does not take images.")
-        from PIL import Image
-
-        images = [np.asarray(Image.open(f).convert("RGB")) for f in args.image]
-        prompt, pixel_values = processor(prompt, images=images)
+        images = [load_image(processor, f) for f in args.image]
+        prompt, media_inputs = processor(prompt, images=images)
     else:
-        pixel_values = None
+        media_inputs = {}
     prompt = tokenizer.encode(prompt, add_special_tokens=not use_chat_template)
 
-    if pixel_values is not None:
-        input_embeddings = model.embed_inputs(
-            mx.array(prompt), pixel_values=pixel_values
-        )
-        # The prefill runs on another stream: compute the vision rows first.
+    if media_inputs:
+        input_embeddings = model.embed_inputs(mx.array(prompt), **media_inputs)
+        # The prefill runs on another stream: compute the media rows first.
         mx.eval(input_embeddings)
     else:
         input_embeddings = None
